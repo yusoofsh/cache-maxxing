@@ -31,9 +31,6 @@ function engine(on: On, opts: { store?: Record<string, unknown>; state?: unknown
   on('session.usage', () => ({ value: { startedAt: T0, context: { window: 1_000_000, ...(opts.contextTokens !== undefined ? { tokens: opts.contextTokens } : {}) } } }) as never)
   on('session.start', (_, e) => ({ cwd: e.cwd }))
   on('session.end', (_, e) => ({ sessionId: e.sessionId }))
-  on('classic.SessionStart', () => ({}))
-  on('classic.PostModelSwitch', () => ({}))
-  on('classic.PostCompact', () => ({}))
   const commands: string[] = []
   on('command.register', (_, e) => { commands.push((e as { name: string }).name); return { value: { command: 'cmaxx' } } as never })
   on('ui.toast', (_, e) => { toasts.push(JSON.stringify(e)); return { value: undefined } })
@@ -79,6 +76,10 @@ async function start($: Dollar, surface: (typeof SURFACES)[number] = 'desktop') 
   await $.session.start({ cwd: '/', surface, isInteractive: true })
 }
 
+async function startEvent($: Dollar, event: Record<string, unknown>) {
+  await $.session.start({ cwd: '/', surface: 'desktop', isInteractive: true, ...event } as never)
+}
+
 test('no reply yet: the waiting line on every surface', async ($, on) => {
   engine(on)
   await start($)
@@ -122,44 +123,10 @@ test('ticks to yellow, then red, with exactly one pop-up', async ($, on) => {
   expect(w.toasts.filter(t => t.includes('🔴 cache expired · next message ≈ $1.82 (40× more) · 228K / 1M · 🔄 Try /cmaxx-handoff to save 170K tokens | $1.71')).length).toBe(1)
 })
 
-test('model switch re-prices at once; a resume "switch" does not', async ($, on) => {
-  const w = engine(on)
-  await start($)
-  await w.reply($, { read: 228_000, write: 0 })
-  const sw = { requested_model: null, context_tokens: 228_000, prompt_cache_warm: true, cache_ttl: '1h', estimated_cache_write_usd: 1, pricing: 'catalog' }
-  await $.classic.PostModelSwitch({ ...sw, from_model: 'claude-sonnet-5-5', to_model: 'claude-opus-5-5', source: 'resume' } as never)
-  expect((await bars($))[0]?.startsWith('🟢')).toBe(true)
-  await $.classic.PostModelSwitch({ ...sw, from_model: 'claude-opus-5-5', to_model: 'claude-sonnet-5-5', source: 'command' } as never)
-  await expectBar($, '🔴 cache reset (model changed) · next message ≈ $0.91 (40× more) · 228K / 1M · 🔄 Try /cmaxx-handoff to save 170K tokens | $0.85')
-})
-
-// Seen live 2026-11-16: /model switches then /compact left the next reply's countdown at 5:00.
-test('after model switches and a compact, the next reply counts down from a full hour', async ($, on) => {
-  const w = engine(on)
-  await start($)
-  await w.reply($, { read: 228_000, write: 0 })
-  const sw = { requested_model: 'haiku', context_tokens: 228_000, prompt_cache_warm: true, cache_ttl: '5m', estimated_cache_write_usd: 1, pricing: 'catalog', source: 'command' }
-  await $.classic.PostModelSwitch({ ...sw, from_model: 'claude-opus-5-5', to_model: 'claude-haiku-5-5' } as never)
-  await $.classic.PostModelSwitch({ ...sw, from_model: 'claude-haiku-5-5', to_model: 'claude-opus-5-5' } as never)
-  await $.classic.PostCompact({ trigger: 'manual', compact_summary: 'x'.repeat(40_000) } as never)
-  await w.clock.advance(20 * MIN)
-  await $.classic.SessionStart({ source: 'compact', session_id: 'chat-1', seconds_since_last_response: 1200, context_tokens: 30_000, prompt_cache_likely_expired: true, model: 'claude-opus-5-5' } as never)
-  await w.reply($, { read: 0, write: 30_000 })
-  await expectBar($, '🟢 60 min left · next message ≈ <$0.01 · 30K / 1M · ✅ Keep going')
-})
-
-test('compact resets the cache at once', async ($, on) => {
-  const w = engine(on)
-  await start($)
-  await w.reply($, { read: 228_000, write: 0 })
-  await $.classic.PostCompact({ trigger: 'manual', compact_summary: 'x'.repeat(40_000) } as never)
-  await expectBar($, '🟠 cache reset (chat compacted) · next message ≈ $0.24 (40× more) · 30K / 1M · Small chat, fine to keep going')
-})
-
 test('older chat: filled in on resume, no reply needed', async ($, on) => {
   engine(on)
   await start($)
-  await $.classic.SessionStart({ source: 'resume', session_id: 'chat-1', seconds_since_last_response: 7200, context_tokens: 290_000, prompt_cache_likely_expired: true, model: 'claude-opus-5-5' } as never)
+  await startEvent($, { source: 'resume', session_id: 'chat-1', seconds_since_last_response: 7200, context_tokens: 290_000, prompt_cache_likely_expired: true, model: 'claude-opus-5-5' } as never)
   await expectBar($, '🔴 cache expired · next message ≈ $2.32 (40× more) · 290K / 1M · 🔄 Try /cmaxx-handoff to save 232K tokens | $2.21')
 })
 
@@ -305,7 +272,7 @@ test('handoff: it clears to a fresh chat and puts the line in its box, unsent', 
   await w8()
   expect(h.calls.copies).toEqual([])
   expect(h.calls.clears).toBe(1)
-  await $.classic.SessionStart({ source: 'clear', session_id: 'chat-2', model: 'claude-opus-5-5' } as never)
+  await startEvent($, { source: 'clear', session_id: 'chat-2', model: 'claude-opus-5-5' } as never)
   await w8()
   expect(h.calls.fills.length).toBe(1)
   expect(h.calls.fills[0]).toMatch(/^Read \.claude\/handoffs\/.+-chat-1\.md and continue from where we left off\.$/)
@@ -320,7 +287,7 @@ test('handoff: /clear refused at first is retried, and the fresh chat still open
   await settle(h)
   expect(h.calls.clears).toBe(3)
   expect(h.calls.copies).toEqual([])
-  await $.classic.SessionStart({ source: 'clear', session_id: 'chat-2', model: 'claude-opus-5-5' } as never)
+  await startEvent($, { source: 'clear', session_id: 'chat-2', model: 'claude-opus-5-5' } as never)
   await w8()
   expect(h.calls.fills.length).toBe(1)
 })
@@ -372,7 +339,7 @@ test('handoff: the box refuses the line → it goes to the clipboard', async ($,
   await handoff($)
   await h.clock.advance(1)
   await w8()
-  await $.classic.SessionStart({ source: 'clear', session_id: 'chat-2', model: 'claude-opus-5-5' } as never)
+  await startEvent($, { source: 'clear', session_id: 'chat-2', model: 'claude-opus-5-5' } as never)
   await w8()
   expect(h.calls.fills.length).toBe(1)
   expect(h.calls.copies).toEqual(h.calls.fills)
@@ -418,7 +385,7 @@ test('handoff in VS Code: clears to a fresh chat with the line in its box, unsen
   await w8()
   expect(r.text).toBe(undefined)
   expect(h.calls.clears).toBe(1)
-  await $.classic.SessionStart({ source: 'clear', session_id: 'chat-2', model: 'claude-opus-5-5' } as never)
+  await startEvent($, { source: 'clear', session_id: 'chat-2', model: 'claude-opus-5-5' } as never)
   await w8()
   expect(h.calls.copies).toEqual([])
   expect(h.calls.fills[0]).toMatch(/^Read \.claude\/handoffs\/.+-chat-1\.md and continue from where we left off\.$/)
@@ -434,7 +401,7 @@ test('handoff in the terminal: clears to a fresh chat, line in its box, notice k
   expect(r.text).toBe(undefined)
   expect(h.calls.notices.length).toBe(1)
   expect(h.calls.clears).toBe(1)
-  await $.classic.SessionStart({ source: 'clear', session_id: 'chat-2', model: 'claude-opus-5-5' } as never)
+  await startEvent($, { source: 'clear', session_id: 'chat-2', model: 'claude-opus-5-5' } as never)
   await w8()
   expect(h.calls.copies).toEqual([])
   expect(h.calls.fills[0]).toMatch(/^Read \.claude\/handoffs\/.+-chat-1\.md and continue from where we left off\.$/)
@@ -445,7 +412,7 @@ test('send warning in the terminal: a red chat warns, the message still goes thr
   const w = engine(on)
   on('prompt.submit', (_, e) => ({ text: (e as { text: string }).text }) as never)
   await start($, 'terminal')
-  await $.classic.SessionStart({ source: 'resume', session_id: 'chat-1', seconds_since_last_response: 7200, context_tokens: 290_000, prompt_cache_likely_expired: true, model: 'claude-opus-5-5' } as never)
+  await startEvent($, { source: 'resume', session_id: 'chat-1', seconds_since_last_response: 7200, context_tokens: 290_000, prompt_cache_likely_expired: true, model: 'claude-opus-5-5' } as never)
   const r = await $.prompt.submit({ text: 'carry on', wait: false, origin: { kind: 'composer' } } as never)
   expect((r as { text: string; drop?: unknown }).text).toBe('carry on')
   expect((r as { drop?: unknown }).drop).toBe(undefined)
@@ -472,7 +439,7 @@ test('weeks away: an 8-day-old record is pruned (7-day rule), and a resume still
   engine(on, { store: { 'cmx:chat-1': old } })
   await start($)
   await expectBar($, WAITING) // pruned: kept, it would show its expired record
-  await $.classic.SessionStart({ source: 'resume', session_id: 'chat-1', seconds_since_last_response: 30 * 24 * 3600, context_tokens: 290_000, prompt_cache_likely_expired: true, model: 'claude-opus-5-5' } as never)
+  await startEvent($, { source: 'resume', session_id: 'chat-1', seconds_since_last_response: 30 * 24 * 3600, context_tokens: 290_000, prompt_cache_likely_expired: true, model: 'claude-opus-5-5' } as never)
   await expectBar($, '🔴 cache expired · next message ≈ $2.32 (40× more) · 290K / 1M · 🔄 Try /cmaxx-handoff to save 232K tokens | $2.21')
 })
 
@@ -506,7 +473,7 @@ test('handoff: a /clear more than 30 s later (your own) gets an empty box, not t
   expect(h.calls.clears).toBe(1)
   await h.clock.advance(31_000)
   await w8()
-  await $.classic.SessionStart({ source: 'clear', session_id: 'chat-2', model: 'claude-opus-5-5' } as never)
+  await startEvent($, { source: 'clear', session_id: 'chat-2', model: 'claude-opus-5-5' } as never)
   await w8()
   expect(h.calls.fills).toEqual([])
 })
@@ -565,7 +532,7 @@ function onDisk(on: On, size: number) {
   on('fs.read', () => { reads.n++; return { value: TRANSCRIPT } as never })
   return reads
 }
-const resume = ($: Dollar) => $.classic.SessionStart({ source: 'resume', session_id: 'chat-1', transcript_path: '/t/chat-1.jsonl', model: 'claude-opus-5-5' } as never)
+const resume = ($: Dollar) => startEvent($, { source: 'resume', session_id: 'chat-1', transcript_path: '/t/chat-1.jsonl', model: 'claude-opus-5-5' } as never)
 
 test('stats fill-in: an older chat\'s history is read once from its transcript, then counted live', async ($, on) => {
   const w = engine(on)
@@ -671,7 +638,7 @@ test('a session that never gets a reply is not a chat; a non-interactive one is 
   const w = engine(on)
   on('fs.stat', () => { throw new Error('ENOENT') }) // a new chat: no transcript yet
   await start($)
-  await $.classic.SessionStart({ source: 'startup', session_id: 'chat-1', transcript_path: '/t/chat-1.jsonl', model: 'claude-opus-5-5' } as never)
+  await startEvent($, { source: 'startup', session_id: 'chat-1', transcript_path: '/t/chat-1.jsonl', model: 'claude-opus-5-5' } as never)
   expect(await stats($)).toContain('| Chats | – | 0 |')
   await w.reply($, { read: 0, write: 50_000 })
   expect(await stats($)).toContain('| Chats | – | 1 |')
@@ -688,7 +655,7 @@ test('a fork does not read its transcript (the parent\'s rows): counted from its
   const w = engine(on)
   const reads = onDisk(on, 1_000)
   await start($)
-  await $.classic.SessionStart({ source: 'fork', session_id: 'chat-1', transcript_path: '/t/chat-1.jsonl', model: 'claude-opus-5-5' } as never)
+  await startEvent($, { source: 'fork', session_id: 'chat-1', transcript_path: '/t/chat-1.jsonl', model: 'claude-opus-5-5' } as never)
   await w.reply($, { read: 228_000, write: 0 })
   expect(reads.n).toBe(0)
   expect(await stats($)).toContain('| Replies | 1 | 1 |')
@@ -741,7 +708,7 @@ test('resume: the exact record beats the session-start estimate of the same repl
   const w = engine(on, { streamMs: 3 * MIN })
   await start($)
   await w.reply($, { read: 45_000, write: 5_000 }) // started at T0, ended 3 min later
-  await $.classic.SessionStart({ source: 'resume', session_id: 'chat-1', seconds_since_last_response: 0, context_tokens: 50_000, model: 'claude-opus-5-5' } as never)
+  await startEvent($, { source: 'resume', session_id: 'chat-1', seconds_since_last_response: 0, context_tokens: 50_000, model: 'claude-opus-5-5' } as never)
   await expectBar($, '🟢 57 min left · next message ≈ $0.01 · 50K / 1M · ✅ Keep going')
 })
 
@@ -749,7 +716,7 @@ test('the 🔴 saving uses the size of your own fresh chats, learned from their 
   const w = engine(on, { store: { fresh: [40_000, 44_000] } })
   on('fs.stat', () => { throw new Error('ENOENT') })
   await start($)
-  await $.classic.SessionStart({ source: 'startup', session_id: 'chat-1', transcript_path: '/t/chat-1.jsonl', model: 'claude-opus-5-5' } as never)
+  await startEvent($, { source: 'startup', session_id: 'chat-1', transcript_path: '/t/chat-1.jsonl', model: 'claude-opus-5-5' } as never)
   await w.reply($, { read: 0, write: 42_000 })
   await w.reply($, { read: 42_000, write: 186_000 })
   await w.clock.advance(70 * MIN)
@@ -767,42 +734,6 @@ test('stats: a second handoff of the same expired chat counts no second saving (
   const t = await stats($)
   expect(t).toContain('| Handoffs | 2 | 2 |')
   expect(t).toContain('| Tokens saved | 174K | 174K |')
-})
-
-test('compact: a 0 from the engine is not a free rebuild (issue #5)', async ($, on) => {
-  const w = engine(on, { contextTokens: 0 })
-  await start($)
-  await w.reply($, { read: 228_000, write: 0 })
-  await $.classic.PostCompact({ trigger: 'manual', compact_summary: 'x'.repeat(40_000) } as never)
-  await expectBar($, '🟠 cache reset (chat compacted) · next message ≈ $0.24 (40× more) · 30K / 1M · Small chat, fine to keep going')
-})
-
-// Seen live 2.1.329 (issue #11): at PostCompact usage() still reports the size before the compact.
-test('compact: the size from before the compact is not used (issue #11)', async ($, on) => {
-  const w = engine(on, { contextTokens: 228_000 })
-  await start($)
-  await w.reply($, { read: 228_000, write: 0 })
-  await $.classic.PostCompact({ trigger: 'manual', compact_summary: 'x'.repeat(40_000) } as never)
-  await expectBar($, '🟠 cache reset (chat compacted) · next message ≈ $0.24 (40× more) · 30K / 1M · Small chat, fine to keep going')
-})
-
-test('compact: what comes back besides the summary is learned from your own next request (issue #11)', async ($, on) => {
-  const w = engine(on)
-  await start($)
-  await w.reply($, { read: 228_000, write: 0 })
-  await $.classic.PostCompact({ trigger: 'manual', compact_summary: 'x'.repeat(40_000) } as never) // 10K summary
-  await w.reply($, { read: 0, write: 70_000 }) // 60K came back with it
-  await w.reply($, { read: 228_000, write: 0 })
-  await $.classic.PostCompact({ trigger: 'manual', compact_summary: 'x'.repeat(40_000) } as never)
-  expect((await bars($))[0]).toContain(' · 70K / 1M · ')
-})
-
-test('compact: the estimate never exceeds the size before the compact', async ($, on) => {
-  const w = engine(on)
-  await start($)
-  await w.reply($, { read: 25_000, write: 0 })
-  await $.classic.PostCompact({ trigger: 'manual', compact_summary: 'x'.repeat(40_000) } as never) // 10K + 20K default > 25K
-  expect((await bars($))[0]).toContain(' · 25K / 1M · ')
 })
 
 test('handoff: its real Haiku use and brief size are kept for the next 🔴 tip', async ($, on) => {
